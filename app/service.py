@@ -81,6 +81,30 @@ def defects_of(conn: sqlite3.Connection, roll_id: int) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+def defects_overlapping_span(
+    conn: sqlite3.Connection, roll_id: int, span_start: int, span_end: int
+) -> list[sqlite3.Row]:
+    """只取与实裁跨度 ``[span_start, span_end)`` 半开相交的疵段。
+
+    交回报“裁下了前 k 片”时，只需按这 k 片的裁位查疵：
+
+    * 卷头前已入账前缀里的疵段（``end_mm <= span_start``）不扫描；
+    * 未裁片与卷尾方向的疵段（``start_mm >= span_end``）不扫描；
+    * 两侧严格不等号即半开区间语义，端点相接（``end == span_start`` 或
+      ``start == span_end``）不算命中。
+
+    命中走 ``idx_defect_roll_span`` 索引，不把整卷疵账搬进 Python。
+    返回顺序与 :func:`defects_of` 一致（``start_mm, id``），保证回包
+    ``overlapping_defects`` 的明细顺序不变。
+    """
+    return conn.execute(
+        "SELECT * FROM defect "
+        "WHERE roll_id = ? AND start_mm < ? AND end_mm > ? "
+        "ORDER BY start_mm, id",
+        (roll_id, span_end, span_start),
+    ).fetchall()
+
+
 def defect_intervals(rows: list[sqlite3.Row]) -> list[tuple[int, int]]:
     return [(d["start_mm"], d["end_mm"]) for d in rows]
 
@@ -584,7 +608,17 @@ def submit_report(
 
     roll = get_roll_row(conn, order["roll_id"])
     head_before = roll["head_mm"]
-    defects = defects_of(conn, roll["id"])
+    # 只按实裁片的裁位查疵：
+    #   k=0（报零片）完全不查疵；
+    #   k>0 时仅取与前 k 片整体跨度 [第一片起点, 第 k 片末端) 半开相交的疵段。
+    # 卷头前缀、未裁片与卷尾上的无关疵段不会被扫描；发单后、本请求发出前
+    # 已入账的新疵同样在该范围内参与判废。
+    if k > 0:
+        span_start = lines[0]["cut_start_mm"]
+        span_end = lines[k - 1]["cut_end_mm"]
+        defects = defects_overlapping_span(conn, roll["id"], span_start, span_end)
+    else:
+        defects = []
 
     cut_results: list[dict] = []
     spoiled_codes: list[str] = []

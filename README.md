@@ -8,7 +8,8 @@
 
 - 交互演示：服务启动后打开 **http://localhost:8000/docs**（Swagger UI，已内置中文说明与示例）
 - 导航页：http://localhost:8000/ ；健康检查：http://localhost:8000/healthz
-- 端到端脚本：`python scripts/demo_flow.py http://localhost:8000`（纯标准库，35 项断言）
+- 端到端脚本：`python scripts/demo_flow.py http://localhost:8000`（纯标准库，35 项断言）；
+  交回优化专项：`python scripts/demo_report_optimization.py http://localhost:8000`（35 项断言）
 
 ---
 
@@ -24,11 +25,16 @@
 | 能排齐才发单，列明各片裁切位置 | `POST /api/rolls/{ref}/orders`：全部约束满足才建单（201），`lines[]` 含 `seq`、`patch_code`、`cut_start_mm`、`cut_end_mm`、`phase_mm`；排不齐返回 422 `layout_unalignable` + 诊断，不建单、不动进度 |
 | 裁工一次领多片，离线从卷头依序裁 | 一张单含全部待补片（或 `patch_codes` 子集）；`seq` 即按裁切位置升序的依序裁序号，位置绝对坐标可直接照单下刀 |
 | 凭单号报裁下了前几片 | `POST /api/orders/{order_no}/reports`，体 `{"cut_count": k}`（0≤k≤片数）；按 `seq≤k` 认定前 k 片 |
+| **交回只按实裁片裁位查疵** | `service.defects_overlapping_span`：一条带跨度谓词的索引 SQL（`start_mm < 第k片末端 AND end_mm > 第1片起点`）只取回与实裁跨度半开相交的疵段；卷头已入账前缀、未裁片/卷尾的无关疵段不扫描；`cut_count=0` 完全不查疵（`tests` 中用 SQLite trace 断言零缺陷查询） |
+| **请求前已入账的新疵参与判废** | 查疵在交回事务内即时执行，发单后至请求前任何时刻补报的疵段只要与实裁片相交即判废；端点相接（半开）不算命中 |
+| **同一疵段命中多片，每片明细都列出** | 逐片独立做半开相交判断，`cut_results[].overlapping_defects` 对每个判废片列出全部命中疵段（不去重、不只记首个），顺序按 `start_mm, id` |
 | 同卷只留一张未交回的单 | 发单前查 `status='open'` 的单，存在即 409 `open_order_exists` 并带回该单 |
 | 重启后仍可交回 | 全部状态在 SQLite 文件；容器卷持久化；pytest 与真实 uvicorn 杀进程重启均验证（见第 6 节） |
 | 原样重报返回原结果 | 双保险幂等：`idempotency_key` 唯一键 + 请求体指纹；重放返回首次响应快照与响应头 `X-Idempotent-Replay: true`，不重复推进/记账；不同内容重报已交回单 → 409 |
 | 发单后仍可给尚未入账的布段报疵 | `POST /api/rolls/{ref}/defects` 随时登记；响应给出与已入账前缀 `[0, head_mm)` 的相交标志、当前未交回单中受风险的计划位 |
-| 回报列出还缺哪些片 | 响应 `still_missing[]`（含 `reason`: `not_cut_in_this_report` / `cut_but_hit_defect` / `pending`）与 `still_missing_codes` |
+| 回报列出还缺哪些片 | 响应 `still_missing[]`（含 `reason`: `not_cut_in_this_report` / `cut_but_hit_defect` / `pending`）与 `still_missing_codes`；回包字段与 `cut_results` 明细顺序（按 `seq` 升序）与原接口完全一致 |
+| 交回写入失败保留旧账，可凭原单再报 | 交回的全部 UPDATE/INSERT 在 `get_conn` 同一事务内，异常整体 rollback：单据保持 `open`、卷头与 patch 状态不变、不写 `cut_report`；客户端用原请求体重试即可（有专项测试注入 `datetime()` 故障验证） |
+| 老 SQLite 数据卷平滑升级 | 新索引 `idx_defect_roll_span` 用 `CREATE INDEX IF NOT EXISTS` 幂等补建，不改表结构；升级前领的 open 单重启后可直接交回（TestClient 与真实 uvicorn+老库文件两种方式均实测，见第 6 节） |
 | 卷头推进到最后一片的末端，零片不推进 | `k>0` 时 `head_mm = lines[k-1].cut_end_mm`；`k=0` 保持不变；响应含 `head_mm_before/after/advance_mm` |
 | 遇到新疵段的已裁片仍算缺片 | 两条路径都覆盖：① 交回时按**最新**疵段判定，命中的已裁片 `cut_status=spoiled`、patch 回 `pending`；② 交回后才补报的疵段由对账逻辑把命中的 `cut_ok` 行改判 spoiled 并回退 patch |
 | 下次从剩卷再排，排不齐也保留已裁进度 | 新单以 `head_mm` 为游标只排 `[head, L)`；422 失败不写单；已 done 片与 head 保留（有专门测试 `test_layout_failure_keeps_cut_progress`） |
@@ -50,9 +56,11 @@
 ├── tests/
 │   ├── conftest.py
 │   ├── test_layout.py     # 求解器单测 + 120 组随机小例与暴力枚举对拍
-│   └── test_api_flow.py   # 全流程 API/幂等/重启/故障保留测试
+│   ├── test_api_flow.py   # 全流程 API/幂等/重启/故障保留测试
+│   └── test_report_optimization.py # 交回查疵范围/端点相接/同疵多片/写失败回滚/老卷升级
 ├── scripts/
-│   └── demo_flow.py    # 对活服务的 35 项端到端断言（纯标准库）
+│   ├── demo_flow.py    # 对活服务的 35 项端到端断言（纯标准库）
+│   └── demo_report_optimization.py # 交回优化专项 35 项活服务断言
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt       # 运行依赖（锁定版本）
@@ -92,7 +100,9 @@ docker compose down -v     # 删除命名卷，下次启动重新播种 DEMO-STR
 3. `POST /api/rolls/DEMO-STRIPE-01/defects` —— 发单后补一个疵段（可填某条 line 的
    `cut_start_mm/cut_end_mm` 制造“新疵命中计划片”）。
 4. `POST /api/orders/{order_no}/reports`，body 如 `{"cut_count": 3}` —— 看 `still_missing`
-   与 `roll.head_mm_after`。
+   与 `roll.head_mm_after`；服务只按这 3 片的裁位查疵（可先在卷头前缀或未裁片区域
+   补疵，观察它们不出现在 `overlapping_defects` 中）。试一次 `{"cut_count": 0}`，
+   卷头不推进且不产生查疵。
 5. 再发一次同样的回报 —— 看到响应头 `X-Idempotent-Replay: true` 且 body 与首次一致。
 6. `POST /api/rolls/DEMO-STRIPE-01/orders` —— 从新卷头对仍缺片重排。
 
@@ -172,6 +182,10 @@ python3 scripts/demo_flow.py http://localhost:8000
 - `order_line.cut_status`：`planned` / `cut_ok` / `spoiled`。
 - `cut_report`：每单至多一条回报，存幂等键、请求指纹与**首次响应快照 JSON**；
   重放直接返回快照。
+- `defect` 索引：`idx_defect_roll(roll_id)` 与 `idx_defect_roll_span(roll_id, start_mm)`；
+  后者服务交回的跨度查疵（`IF NOT EXISTS` 幂等，老卷重启自动补建，无需手工迁移）。
+- 交回查疵范围：只取与“前 k 片整体跨度 `[lines[0].cut_start_mm, lines[k-1].cut_end_mm)`”
+  半开相交的疵段（`k=0` 不查），再逐片做半开相交判定；半开语义保证端点相接不命中。
 
 ### 错误码
 
@@ -197,7 +211,7 @@ python3 scripts/demo_flow.py http://localhost:8000
 
 ```bash
 .venv/bin/python -m pytest -q
-# 结果：148 passed（约 1.5s）
+# 结果：156 passed（约 2s）
 ```
 
 覆盖：
@@ -207,7 +221,13 @@ python3 scripts/demo_flow.py http://localhost:8000
 - API：录入校验（严格整数、≤10 片、相位/疵段边界）、种子与 /docs/openapi、
   发单位置不变量、同卷唯一未交回单、子集发单、部分回报+卷头推进+无键/有键幂等重放、
   零片不推进、超量回报、发单后报疵判废并重排、交回后报疵回退 done 片、
-  排不齐保留进度与审计事件、事件流水、**SQLite 文件级“重启”后状态与重放**。
+  排不齐保留进度与审计事件、事件流水、**SQLite 文件级“重启”后状态与重放**；
+- 交回优化专项（`test_report_optimization.py`，8 个用例）：
+  报零片不产生任何 defect 查询（SQLite trace 断言）、部分交回只有一条带跨度谓词的
+  查疵 SQL、卷头前缀/未裁片疵段不命中、端点相接不算命中（压 1mm 才算）、
+  同一疵段覆盖多片时每片明细都列出、一片命中两疵两段都列出、
+  疵账增多前后两次部分交回对比、注入写故障验证整单回滚且原单可再报、
+  用升级前 schema 的老数据卷启动后老 open 单直接交回且索引自动补建。
 
 ### 活服务端到端脚本
 
@@ -215,7 +235,21 @@ python3 scripts/demo_flow.py http://localhost:8000
 CUTTING_DB=./data/local.db .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 /usr/bin/python3 scripts/demo_flow.py http://127.0.0.1:8000
 # 结果：===== 结果：35 项检查，0 项失败 ===== 🎉
+.venv/bin/python scripts/demo_report_optimization.py http://127.0.0.1:8000
+# 结果：===== 结果：35 项检查，0 项失败 ===== 🎉
 ```
+
+`demo_report_optimization.py` 实测的交回优化链路（三个独立卷）：
+
+1. **疵账增多前后的部分交回对比**：卷 A 无疵发单 → 报前 2 片全部合格、卷头推进；
+   剩卷发第二单 → **发单后补疵**（覆盖第二单第 1 片）并再放两条无关疵
+   （第一片起点之前的卷头前缀疵、未裁片上的疵）→ 报前 1 片仅新疵命中判废、
+   无关疵零命中，卷头按实裁推进、判废片列入 `still_missing`；两次交回原样重报均逐字返回首次回包。
+2. **报零片不查疵**：卷 B 零片回报卷头不动、缺片原因 `not_cut_in_this_report`、
+   可幂等重放；与裁片两端点相接的疵段不判废（同单不同 `cut_count` 重报按 409 旧账保留）。
+3. **同一疵段命中多片**：卷 C 一个 `[0,900)` 疵段覆盖首尾相接的 3 片，
+   三片全部判废且每片 `overlapping_defects` 都列出同一疵段 id，卷头仍推进到 900。
+4. 台账核对：合格片保持 `done`、卷头累计推进、两张裁单历史与事件流水完整。
 
 脚本实测跑出的排位示例（FLOW 卷，P=240，疵段 `[2400,3000)`、`[7200,7680)`，
 发单后又对 seq=2 的 CP-01 区间补了疵）：
@@ -242,6 +276,14 @@ seq=4 CP-04 [1620,2340)  phase=180  start mod 240 = 180
 2. 建 `RESTART-OPEN` 卷并发单（保持 open）；杀掉服务进程再启动；对重启前的
    未交回单 `CD-20261204-R004-01` 报 `cut_count=1`：200，卷头 `0 → 225`，
    O2 合格、O1 仍缺 —— “重启后仍可交回”成立。
+3. **老数据卷升级实测（本次优化新增）**：用“升级前”建表语句手工构造
+   `/tmp/legacyvol/cutting.db`（只有旧索引 `idx_defect_roll`、无
+   `idx_defect_roll_span`），内置 open 单 `CD-LEGACY-LIVE`（L1 `[0,240)`、
+   L2 `[240,480)`）与老账疵段 `[300,400)`；用新版本 uvicorn 指向该文件启动：
+   启动后 `PRAGMA index_list(defect)` 显示新索引已幂等补建、既有数据无损；
+   直接对老单报 `cut_count=2` → 200，L1 合格、L2 被老账疵段判废、卷头
+   `0 → 480`；原样重报带 `X-Idempotent-Replay: true` 且回包逐字一致；
+   台账 L1=done / L2=pending。即“升级前领的单可直接交回”在真实进程下成立。
 
 ### 交付前改动核对
 
@@ -289,3 +331,8 @@ CUTTING_DB=./data/dev.db .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 
    百万毫米级卷长，可改用 CP-SAT/OR-Tools 或带候选剪枝的 CSP。
 6. 未做前端页面（需求指定在 `/docs` 演示）；`/` 仅为导航页。如需车间触屏界面，
    可在现有 API 上加静态 SPA。
+7. 交回查疵的跨度谓词以“前 k 片整体外包跨度”为 SQL 过滤条件，跨度内间隙
+   （片与片之间）的疵段会被取回再由逐片半开判定排除；由于 lines 按位置升序且
+   片数 ≤10，取回行数仍只与实裁邻域疵段数相关，不触碰卷头前缀与未裁片区域。
+8. 写故障回滚测试通过覆盖 SQLite `datetime()` 函数模拟；磁盘满/IO 错误等真实
+   故障路径依赖同一事务机制（`get_conn` 异常即 rollback），未做物理注入实测。

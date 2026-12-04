@@ -55,6 +55,9 @@ CREATE TABLE IF NOT EXISTS defect (
     created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_defect_roll ON defect(roll_id);
+-- 交回报按实裁跨度查疵：(roll_id, start_mm) 范围扫描，避免无关疵段全表加载。
+-- IF NOT EXISTS 对升级前的既有数据卷同样安全，容器重启时自动补建。
+CREATE INDEX IF NOT EXISTS idx_defect_roll_span ON defect(roll_id, start_mm);
 
 CREATE TABLE IF NOT EXISTS patch (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
